@@ -1,0 +1,81 @@
+name: 柚月 · 测试后同步发布
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/yuzuki-sync.yml'
+      - '.github/yuzuki*.py'
+
+permissions: {}
+concurrency:
+  group: yuzuki-main-sync
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'zhq4768/yuzuki-Memory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.candidate.outputs.publish }}
+      upstream: ${{ steps.candidate.outputs.upstream }}
+      tree: ${{ steps.candidate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 自检版本更新、冲突与分支保护
+        run: python3 -I .github/yuzuki-tests.py
+      - name: 只读试合并
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/yuzuki-sync.py prepare
+      - name: 准备并核验 SillyTavern 1.19.0 测试样本
+        if: steps.candidate.outputs.test == '1'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/st/public"
+          src="$RUNNER_TEMP/st/public/script.js"
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/SillyTavern/SillyTavern/7e8663cd9c184a550b37238218bdd32c6efc68e9/public/script.js -o "$src"
+          test "$(git hash-object --no-filters "$src")" = 777a2d5983a6283ef9b26726e75192da1e3f3cea
+      - name: 在断网、只读且不含凭据的容器内运行完整测试
+        if: steps.candidate.outputs.test == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/test.tap"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges \
+            --user 1000:1000 --tmpfs /tmp:rw,noexec,nosuid,size=128m --pids-limit 256 --memory 4g \
+            -v "$RUNNER_TEMP/candidate:/app:ro" -v "$RUNNER_TEMP/st:/st:ro" \
+            -e SILLYTAVERN_SOURCE_DIR=/st -w /app node:20.17.0-bookworm-slim \
+            node --test --test-reporter=tap > "$tap" 2>&1 || {
+              grep -E '^not ok [0-9]+' "$tap" | head -c 1200 | sed 's/^/test: /' || true
+              exit 1
+            }
+          python3 -I .github/yuzuki-sync.py check-tap "$tap"
+
+  publish:
+    needs: verify
+    if: needs.verify.result == 'success' && needs.verify.outputs.publish == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 从原始提交重建并核对已测版本，再一起推送 main 和标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_UPSTREAM: ${{ needs.verify.outputs.upstream }}
+          TESTED_TREE: ${{ needs.verify.outputs.tree }}
+        run: python3 -I .github/yuzuki-sync.py publish
