@@ -361,7 +361,9 @@ function installNativeSaves(host, options = {}) {
 }
 
 async function settleNativeSave() {
-    for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+    // The VM and host promise queues can interleave differently across Node versions.
+    // Drain both before asserting on captured requests. Host timers remain mocked.
+    await new Promise(resolve => setImmediate(resolve));
 }
 
 test('installed SillyTavern saves floor-ledger markers with their original messages', {

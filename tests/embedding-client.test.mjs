@@ -812,6 +812,114 @@ for (const managedBook of [
     });
 }
 
+for (const [kind, method, prefix] of [
+    ['summary', 'syncSummaryToBook', 'yzm_summary_book_'],
+    ['character_profile', 'syncCharacterProfilesToBook', 'yzm_character_book_'],
+    ['item_tracking', 'syncItemTrackingToBook', 'yzm_item_tracking_book_'],
+    ['world_setting', 'syncWorldSettingsToBook', 'yzm_world_setting_book_'],
+]) {
+    test(`${kind} keeps concurrent Unicode sessions separate and reuses legacy IDs`, async () => {
+        const { window: { YuzukiMemory: memory } } = await createVectorStoreSandbox();
+        const store = memory.VectorStore;
+        const purged = [];
+        store.purgeBackendBook = async id => purged.push(id);
+        store.purgeLocalBook = async id => purged.push(id);
+        store.saveLibrary = async () => true;
+        const legacy = prefix + 'chat___';
+        store.library = store.normalizeLibrary({
+            [legacy]: { sessionId: 'chat:清晨', name: '原名', autoName: false, chunks: ['原文'] },
+        });
+        const sync = (name, chunks) => store[method](chunks, 'chat:' + name, '同名书');
+        const [one, two] = await Promise.all([sync('暮色', ['甲']), sync('深夜', ['乙'])]);
+        assert.equal(new Set([legacy, one.bookId, two.bookId]).size, 3);
+        assert.notEqual(store.getVectorCollectionId(one.bookId), store.getVectorCollectionId(two.bookId));
+        assert.equal((await sync('黎明', [])).removed, false);
+        assert.deepEqual(purged, []);
+        assert.equal((await sync('清晨', ['丙'])).bookId, legacy);
+        assert.equal(store.getBook(legacy).name, '原名');
+        assert.equal(store.getBook(legacy).chunks[0], '丙');
+        assert.equal((await sync('暮色', [])).removed, true);
+        assert.deepEqual(purged, [one.bookId, one.bookId]);
+        assert.equal(store.getBook(two.bookId).chunks[0], '乙');
+        assert.equal(store.findSessionBookId(kind, 'chat:深夜'), two.bookId);
+    });
+}
+
+test('explicit session sync never borrows the active chat aliases or owner', async () => {
+    const sandbox = await createVectorStoreSandbox({
+        context: { characterId: 0, characters: [{ avatar: 'hero.png' }], chatId: '甲' },
+    });
+    const { VectorStore: store } = sandbox.window.YuzukiMemory;
+    sandbox.window.YuzukiMemory.Storage = {
+        getCurrentSessionId: () => 'char:0:甲',
+        getCurrentSessionAliases: () => ['char:0:甲', 'char:hero.png:甲', 'chat:甲'],
+    };
+    store.saveLibrary = async () => true;
+    store.library = store.normalizeLibrary({
+        legacy: {
+            ownerType: 'session', kind: 'summary', sessionId: 'char:hero.png:甲',
+            owner: { chatId: '甲', characterAvatar: 'hero.png' }, chunks: ['甲原文'],
+        },
+        unrelated: {
+            ownerType: 'session', kind: 'summary', sessionId: 'chat:甲',
+            owner: { chatId: '甲', characterAvatar: 'other.png' }, chunks: ['其他角色'],
+        },
+    });
+    assert.equal(store.findSessionBookId('summary', 'char:0:甲'), 'legacy');
+    assert.equal(store.isBookVisibleInSession('legacy', 'char:1:甲'), false);
+    assert.equal(store.isBookVisibleInSession('unrelated'), false);
+    store.selectedBookId = 'legacy';
+    const other = await store.syncSummaryToBook(['乙原文'], 'group:2:乙', '同名书');
+    assert.notEqual(other.bookId, 'legacy');
+    assert.equal(store.selectedBookId, 'legacy');
+    const owner = store.getBook(other.bookId).owner;
+    assert.equal(owner.chatId, '乙');
+    assert.equal(owner.groupId, '2');
+    assert.equal(owner.characterAvatar, '');
+    assert.equal(store.isBookVisibleInSession(other.bookId), false);
+    assert.equal((await store.syncSummaryToBook([], 'char:1:甲')).removed, false);
+    assert.equal(store.getBook('legacy').chunks[0], '甲原文');
+});
+
+test('occupied generated IDs are skipped and same-session table writes wait for a pending purge', async () => {
+    const { window: { YuzukiMemory: { VectorStore: store } } } = await createVectorStoreSandbox();
+    const session = 'chat:清晨';
+    const taken = store.getItemTrackingBookId(session);
+    store.library[taken] = store.normalizeBook({ name: '保留的全局书', chunks: ['全局内容'] });
+    store.saveLibrary = async () => true;
+    store.purgeLocalBook = async () => true;
+    let release;
+    store.purgeBackendBook = () => new Promise(resolve => { release = resolve; });
+    const first = await store.syncItemTrackingToBook(['旧'], session);
+    assert.notEqual(first.bookId, taken);
+    const removing = store.syncItemTrackingToBook([], session);
+    await new Promise(resolve => setImmediate(resolve));
+    const updating = store.syncItemTrackingToBook(['新'], session);
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    const [cleared, last] = await Promise.all([removing, updating]);
+    assert.equal(cleared.removed, true);
+    assert.equal(last.bookId, first.bookId);
+    assert.equal(store.getBook(last.bookId).chunks[0], '新');
+    assert.equal(store.getBook(taken).chunks[0], '全局内容');
+});
+
+test('a queued clear cannot remove a book renamed to another session', async () => {
+    const { window: { YuzukiMemory: { VectorStore: store } } } = await createVectorStoreSandbox();
+    store.saveLibrary = async () => true;
+    const created = await store.syncSummaryToBook(['原文'], 'chat:原名');
+    let release;
+    const blocked = store.enqueueVectorTask(created.bookId, () => new Promise(resolve => { release = resolve; }));
+    const clearing = store.syncSummaryToBook([], 'chat:原名');
+    await new Promise(resolve => setImmediate(resolve));
+    await store.handleChatRenamed({ oldFileName: '原名', newFileName: '新名' });
+    release();
+    await blocked;
+    assert.equal((await clearing).success, false);
+    assert.equal(store.findSessionBookId('summary', 'chat:新名'), created.bookId);
+    assert.equal(store.getBook(created.bookId).chunks[0], '原文');
+});
+
 test('session-managed books are scoped to their chat while imported books remain global', async () => {
     const sandbox = await createVectorStoreSandbox();
     const memory = sandbox.window.YuzukiMemory;

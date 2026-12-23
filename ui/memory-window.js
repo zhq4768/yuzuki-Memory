@@ -669,6 +669,15 @@
             && loadedSessionId === currentSessionId;
     }
 
+    function captureTaskSessionGuard() {
+        const revision = sessionLoadRevision;
+        const sessionId = loadedSessionId;
+        const storage = getStorage();
+        const target = storage?.captureChatSaveTarget?.();
+        return () => sessionId === loadedSessionId && revision === sessionLoadRevision && isSessionStateReady()
+            && (!target || storage.isChatSaveTargetCurrent(target));
+    }
+
     function getTables() {
         return getState().tables;
     }
@@ -6494,19 +6503,38 @@
     }
 
     async function syncSummaryToVectorBook(options = {}) {
+        const isCurrent = captureTaskSessionGuard();
+        const cancelled = { success: false, cancelled: true, error: '聊天已切换，已停止同步总结。' };
+        if (!isCurrent()) return cancelled;
+        const sessionId = loadedSessionId;
         const store = await ensureVectorStoreReady();
+        if (!isCurrent()) return cancelled;
         if (!store) return { success: false, error: '向量书模块尚未加载' };
-        const result = await store.syncSummaryToBook(getSummaryVectorChunks(), getStorage()?.getCurrentSessionId?.() || 'default', getCurrentChatVectorBookName());
+        const chunks = getSummaryVectorChunks();
+        const result = await store.syncSummaryToBook(chunks, sessionId, getCurrentChatVectorBookName());
+        if (!isCurrent()) return cancelled;
         if (!result.success) return result;
-        const hiddenSummaryCount = options.hideAfterSync === true ? hideSummaryRecordsAfterVectorSync() : 0;
-        if (options.vectorize === true && result.removed !== true && result.count > 0) {
-            const vectorizeResult = await store.vectorizeBook(result.bookId, options.onProgress || null);
-            return { ...result, vectorized: true, vectorizeResult, hiddenSummaryCount };
+        if (options.vectorize !== true || result.removed === true || !result.count) {
+            return { ...result, vectorized: false, hiddenSummaryCount: 0 };
         }
-        return { ...result, vectorized: false, hiddenSummaryCount };
+        const vectorizeResult = await store.vectorizeBook(result.bookId, options.onProgress || null);
+        if (!isCurrent()) return cancelled;
+        if (!vectorizeResult?.success || vectorizeResult.errors > 0) {
+            return { success: false, vectorizeResult, error: vectorizeResult?.error || '向量化未完成，已保留总结显示。' };
+        }
+        let hiddenSummaryCount = 0;
+        if (options.hideAfterSync === true) {
+            const latest = getSummaryVectorChunks();
+            if (latest.length !== chunks.length || latest.some((text, index) => text !== chunks[index])) {
+                return { success: false, cancelled: true, error: '同步期间总结有变动，已保留显示，请重新同步。' };
+            }
+            hiddenSummaryCount = hideSummaryRecordsAfterVectorSync();
+        }
+        return { ...result, vectorized: true, vectorizeResult, hiddenSummaryCount };
     }
 
     async function syncSummaryToWorldbook() {
+        if (!isSessionStateReady()) return { success: false, cancelled: true, error: '当前聊天尚未就绪。' };
         const manager = YuzukiMemory.WorldbookManager;
         if (!manager?.syncSummaryEntriesToWorldbook) return { success: false, error: '世界书同步模块尚未加载' };
         return manager.syncSummaryEntriesToWorldbook(
@@ -6575,9 +6603,10 @@
     }
 
     async function syncExistingSummaryVectorBook() {
+        const isCurrent = captureTaskSessionGuard();
         const store = await ensureVectorStoreReady();
         const sessionId = getStorage()?.getCurrentSessionId?.() || loadedSessionId || 'default';
-        if (!isSessionStateReady() || loadedSessionId !== sessionId) {
+        if (!isCurrent() || !isSessionStateReady() || loadedSessionId !== sessionId) {
             return { success: true, unchanged: true, deferred: true };
         }
         if (!store?.findExactSessionBookId?.('summary', sessionId)) return { success: true, unchanged: true };
@@ -9033,7 +9062,10 @@
         console.log(`[yuzuki-Memory] ${message}`);
     }
 
-    async function runSingleTaskBatch(action, options) {
+    async function runSingleTaskBatch(action, options, isCurrent = captureTaskSessionGuard()) {
+        const stopped = () => options.signal?.aborted || !isCurrent();
+        const cancelled = { success: false, cancelled: true, error: '任务已停止或聊天已切换。' };
+        if (stopped()) return cancelled;
         const requiresConfirmation = action === 'summaryOptimize' || !options.silent;
         // Long streaming tasks may outlive the state object captured before the request.
         // Always commit explicitly against the latest state after generation finishes.
@@ -9045,6 +9077,7 @@
         else if (action === 'traceOptimize') result = await YuzukiMemory.TaskRunner.runTraceOptimize(state, taskOptions);
         else if (action === 'summaryOptimize') result = await YuzukiMemory.TaskRunner.runSummaryOptimize(state, taskOptions);
         else return { success: false, error: '未知任务类型。' };
+        if (stopped()) return cancelled;
 
         if (!result?.success && String(result?.text || result?.preview || '').trim()) {
             const needsClosureConfirmation = result?.requiresMemoryClosureConfirmation === true;
@@ -9064,6 +9097,7 @@
                 cancelLabel: needsClosureConfirmation ? '取消写入' : '',
                 retryLabel: needsClosureConfirmation ? '重试' : '',
             });
+            if (stopped()) return cancelled;
             if (confirmation?.action === 'retry') {
                 return {
                     ...result,
@@ -9099,6 +9133,7 @@
                 result,
                 compare: action === 'summaryOptimize',
             });
+            if (stopped()) return cancelled;
             if (!confirmation || confirmation.cancelled || confirmation.action === 'cancel') {
                 taskRunnerStopRequested = true;
                 taskRunnerAbortController?.abort?.();
@@ -9118,7 +9153,7 @@
         return result;
     }
 
-    async function runTaskBatchWithRetry(action, options, retries = 1) {
+    async function runTaskBatchWithRetry(action, options, retries = 1, isCurrent = captureTaskSessionGuard()) {
         let lastResult = null;
         let lastError = null;
         for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -9128,7 +9163,7 @@
                 const result = await runSingleTaskBatch(action, {
                     ...options,
                     signal: taskRunnerAbortController.signal,
-                });
+                }, isCurrent);
                 lastResult = result;
                 if (result?.aborted || taskRunnerStopRequested) return { ...result, success: false, cancelled: true, aborted: true, error: '任务已停止。' };
                 if (result?.retryRequested) {
@@ -9192,6 +9227,11 @@
                 return;
             }
         }
+        const isCurrent = captureTaskSessionGuard();
+        if (!isCurrent()) {
+            showTaskToast('聊天尚未就绪，请稍后再试。', 'warning');
+            return;
+        }
         setTaskButtonRunning(button, true);
         taskRunnerBusy = true;
         window.yzmMemoryManualTaskRunning = true;
@@ -9226,7 +9266,8 @@
                         batchIndex: batches.length > 1 ? index + 1 : 0,
                         batchTotal: batches.length,
                         llmSnapshot,
-                    }, action === 'trace' ? 1 : 0);
+                    }, action === 'trace' ? 1 : 0, isCurrent);
+                    if (!isCurrent()) return;
                     if (result?.success || result?.cancelled || result?.toastOnly || result?.retryable === false || batches.length <= 1) break;
                     refreshAfterTask(root);
                     const choice = await openBatchFailureDialog(root, {
@@ -9286,6 +9327,7 @@
                 if (index < batches.length - 1 && !await waitForTaskBuffer('批次间冷却，避免触发限流', 5)) break;
             }
 
+            if (!isCurrent()) return;
             if (taskRunnerStopRequested) {
                 refreshAfterTask(root);
                 window.alert(results.length ? `任务已停止，已完成 ${results.length} 批。` : '任务已停止。');
@@ -9312,6 +9354,7 @@
                 await syncSummaryToVectorBook({ vectorize: true, hideAfterSync: true });
             }
             await waitForTaskBuffer('最终缓冲，等待数据完全落盘', 2);
+            if (!isCurrent()) return;
             showTaskToast(`${getTaskActionLabel(action)}完成：共 ${results.length} 批，写入 ${result.count || 0} 条。`, 'success');
         } catch (error) {
             console.error('[yuzuki-Memory] Task failed.', error);
@@ -9324,7 +9367,7 @@
             taskRunnerStopRequested = false;
             taskRunnerActiveAction = '';
             taskRunnerProgressLabel = '';
-            refreshAfterTask(root);
+            refreshAfterTask(root, { persist: isCurrent() });
             syncVisibleTaskButtons(root);
         }
     }
@@ -16083,7 +16126,10 @@
         intro.textContent = '本次更新内容：';
         const list = document.createElement('ul');
         [
-            '【优化】提升阿里云百炼重排和模型列表接口的 URL 兼容性，避免重复拼接路径。',
+            '【分支】普通隐藏模式下，按新分支的保留数量恢复被插件隐藏的历史楼层。',
+            '【发送】保护手动隐藏、系统提示和工具消息，修正重复过滤。',
+            '【记忆】切换聊天时拦截旧任务写入，修复总结延迟设为 0 仍需等待的问题。',
+            '【向量书】隔离不同聊天的书库，向量化失败时保留总结显示。',
         ].forEach((text) => {
             const item = document.createElement('li');
             item.textContent = text;
@@ -19937,6 +19983,7 @@
 
     function reloadStateForCurrentSession(nextSessionId, previousSessionId) {
         const root = ensureRoot();
+        if (taskRunnerBusy) requestStopTaskRunner(root);
         closeStoryDirectorCard();
         const loadRevision = ++sessionLoadRevision;
         sessionStateReady = false;

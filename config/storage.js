@@ -1723,10 +1723,20 @@
     function bindSessionChange(callback) {
         if (typeof callback !== 'function') return;
 
+        // A -> B -> A can finish before the first deferred check runs. Only
+        // release a provisional guard, never a switch already handed to the UI.
+        let provisionalSwitch = false;
         const handleChange = () => {
             const nextSessionId = getCurrentSessionId();
-            if (nextSessionId === activeSessionId) return;
+            if (nextSessionId === activeSessionId) {
+                if (provisionalSwitch) {
+                    provisionalSwitch = false;
+                    endSessionSwitch();
+                }
+                return;
+            }
 
+            provisionalSwitch = false;
             const previousSessionId = activeSessionId;
             cancelPendingChatSave();
             activeSessionId = nextSessionId;
@@ -1742,7 +1752,10 @@
         const eventTypes = context?.eventTypes || context?.event_types || window.event_types;
         if (eventSource && eventTypes?.CHAT_CHANGED && typeof eventSource.on === 'function') {
             eventSource.on(eventTypes.CHAT_CHANGED, () => {
-                if (getCurrentSessionId() !== activeSessionId) sessionSwitching = true;
+                if (!sessionSwitching && getCurrentSessionId() !== activeSessionId) {
+                    provisionalSwitch = true;
+                    sessionSwitching = true;
+                }
                 window.setTimeout(handleChange, 0);
             });
         }

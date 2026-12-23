@@ -126,12 +126,70 @@ test('silent manual summary commits to the latest state after a long request', a
     vm.createContext(sandbox);
     vm.runInContext(`async ${getFunctionSource('runSingleTaskBatch')}`, sandbox);
 
-    const result = await sandbox.runSingleTaskBatch('summary', { silent: true });
+    const result = await sandbox.runSingleTaskBatch('summary', { silent: true }, () => true);
     assert.equal(taskOptions.previewOnly, true);
     assert.equal(committedState, liveState);
     assert.equal(staleState.records.memory_summary.length, 0);
     assert.equal(liveState.records.memory_summary[0].values.总结内容, '流式总结');
     assert.equal(result.count, 1);
+});
+
+test('a manual result cannot commit to a different chat after generation or confirmation', async () => {
+    for (const stage of ['generate', 'confirm', 'repair', 'aborted']) {
+        let current = true;
+        let commits = 0;
+        const signal = {aborted: false};
+        const sandbox = {
+            YuzukiMemory: {TaskRunner: {
+                async runSummary() {
+                    if (stage === 'generate') current = false;
+                    if (stage === 'aborted') signal.aborted = true;
+                    return {success: stage !== 'repair', text: 'sample'};
+                },
+                rebuildTaskResultFromText: () => ({success: true}),
+            }},
+            getState: () => ({}), ensureRoot: () => ({}), getTaskActionLabel: () => 'summary',
+            openTaskResultConfirmDialog: async () => { current = false; return {text: 'edit'}; },
+            commitTaskResult: () => { commits++; return {success: true}; },
+        };
+        vm.runInNewContext('async ' + getFunctionSource('runSingleTaskBatch'), sandbox);
+        const result = await sandbox.runSingleTaskBatch('summary',
+            {silent: stage === 'generate' || stage === 'aborted', signal}, () => current);
+        assert.equal(commits, 0, stage);
+        assert.equal(result.cancelled, true, stage);
+    }
+});
+
+test('only successful summary indexing in the starting chat can hide unchanged records', async () => {
+    for (const stage of ['before', 'during', 'return', 'edited', 'error', 'success']) {
+        const actions = [];
+        const store = {
+            async syncSummaryToBook(_chunks, id) {
+                actions.push(id);
+                if (stage === 'during') sandbox.loadedSessionId = 'B';
+                return {success: true, count: 1, bookId: 'fixture'};
+            },
+            async vectorizeBook() {
+                actions.push('vector');
+                if (stage === 'return') sandbox.sessionLoadRevision += 2;
+                if (stage === 'edited') sandbox.chunks = ['updated'];
+                return {success: true, errors: stage === 'error' ? 1 : 0};
+            },
+        };
+        const sandbox = {
+            sessionLoadRevision: 1, loadedSessionId: 'A', chunks: ['sample'],
+            getStorage: () => ({getCurrentSessionId: () => sandbox.loadedSessionId}),
+            isSessionStateReady: () => true, getSummaryVectorChunks: () => sandbox.chunks.slice(),
+            getCurrentChatVectorBookName: () => 'fixture',
+            ensureVectorStoreReady: async () => { if (stage === 'before') sandbox.loadedSessionId = 'B'; return store; },
+            hideSummaryRecordsAfterVectorSync: () => { actions.push('hidden'); return 1; },
+        };
+        vm.runInNewContext(getFunctionSource('captureTaskSessionGuard') + '\nasync ' + getFunctionSource('syncSummaryToVectorBook'), sandbox);
+        const result = await sandbox.syncSummaryToVectorBook({vectorize: true, hideAfterSync: true});
+        assert.equal(result.success, stage === 'success', stage);
+        assert.deepEqual(actions, stage === 'before' ? [] : stage === 'during' ? ['A']
+            : stage === 'success' ? ['A', 'vector', 'hidden'] : ['A', 'vector'], stage);
+    }
 });
 
 test('silent manual tasks still show their final success notification', () => {
@@ -745,14 +803,17 @@ test('embedding form saves and restores independent ordinary and summary recall 
     assert.equal(persisted.summaryRecallLimit, 6);
 });
 
-test('release metadata and update notice describe version 1.3.0', () => {
-    assert.equal(manifest.version, '1.3.0');
-    assert.match(indexSource, /const VERSION = '1\.3\.0';/);
+test('release metadata and update notice describe version 1.3.1-tt.1', () => {
+    assert.equal(manifest.version, '1.3.1-tt.1');
+    assert.match(indexSource, /const VERSION = '1\.3\.1-tt\.1';/);
 
     const noticeSource = getFunctionSource('openUpdateNoticeDialog');
     const items = noticeSource.match(/\[\s*([\s\S]*?)\]\s*\.forEach/)?.[1];
     assert.deepEqual(Array.from(items.matchAll(/'([^']+)'/g), (match) => match[1]), [
-        '【优化】提升阿里云百炼重排和模型列表接口的 URL 兼容性，避免重复拼接路径。',
+        '【分支】普通隐藏模式下，按新分支的保留数量恢复被插件隐藏的历史楼层。',
+        '【发送】保护手动隐藏、系统提示和工具消息，修正重复过滤。',
+        '【记忆】切换聊天时拦截旧任务写入，修复总结延迟设为 0 仍需等待的问题。',
+        '【向量书】隔离不同聊天的书库，向量化失败时保留总结显示。',
     ]);
 });
 

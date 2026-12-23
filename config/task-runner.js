@@ -86,7 +86,7 @@
     let autoTaskInterruptedByForeground = false;
     let backgroundGenerationEventDepth = 0;
     let summaryDeletionSyncTimer = null;
-    let summaryDeletionSyncRevision = 0;
+    let pendingSummaryDeletionSync = null;
     let summaryDeletionSyncRunning = false;
     const AUTO_TASK_MESSAGE_STABLE_MS = 1200;
     const SUMMARY_DELETION_SYNC_DELAY_MS = 250;
@@ -522,12 +522,16 @@
     }
 
     function getCurrentSessionId() {
+        if (typeof YuzukiMemory.Storage?.getCurrentSessionId === 'function') {
+            return YuzukiMemory.Storage.getCurrentSessionId() || '';
+        }
         const ctx = getContext() || {};
-        const chatId = ctx.chatMetadata?.file_name || ctx.chatId || ctx.chat?.file_name || '';
+        const chatId = ctx.chatId || ctx.chatMetadata?.file_name || window.chat_metadata?.file_name || ctx.chat?.file_name || '';
         if (!chatId) return '';
         if (ctx.groupId) return `group:${ctx.groupId}:${chatId}`;
         const character = Array.isArray(ctx.characters) ? ctx.characters[ctx.characterId] : null;
-        const characterId = ctx.characterId || character?.avatar || character?.name || ctx.name2 || ctx.characterName;
+        const characterId = [ctx.characterId, character?.avatar, character?.name, ctx.name2, ctx.characterName]
+            .map(value => String(value ?? '').trim()).find(Boolean);
         return characterId ? `char:${characterId}:${chatId}` : `chat:${chatId}`;
     }
 
@@ -3736,6 +3740,12 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
         };
     }
 
+    function normalizeSummaryDelay(value, fallback) {
+        if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return fallback;
+        const delay = Number(value);
+        return Number.isFinite(delay) ? Math.max(0, Math.round(delay)) : fallback;
+    }
+
     function getAutoSummarySettings() {
         const source = parseJsonStorage(AUTO_SUMMARY_SETTINGS_STORAGE_KEY, {});
         const settings = {
@@ -3743,8 +3753,8 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
             summaryEvery: Math.max(1, Math.round(Number(source.summaryEvery) || 20)),
             historyEnabled: source.historyEnabled !== false,
             historyEvery: Math.max(1, Math.round(Number(source.historyEvery) || 100)),
-            summaryDelay: Math.max(0, Math.round(Number(source.summaryDelay) || 2)),
-            historyDelay: Math.max(0, Math.round(Number(source.historyDelay) || 3)),
+            summaryDelay: normalizeSummaryDelay(source.summaryDelay, 2),
+            historyDelay: normalizeSummaryDelay(source.historyDelay, 3),
             directTrigger: typeof source.directTrigger === 'boolean' ? source.directTrigger : true,
             autoSave: typeof source.autoSave === 'boolean' ? source.autoSave : true,
             autoVectorizeAfterHistory: typeof source.autoVectorizeAfterHistory === 'boolean' ? source.autoVectorizeAfterHistory : false,
@@ -3757,15 +3767,16 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
         return settings;
     }
 
-    async function flushSummaryDeletionSync(callbacks = autoTaskCallbacks) {
+    async function flushSummaryDeletionSync() {
         if (summaryDeletionSyncRunning) return;
         summaryDeletionSyncRunning = true;
         window.clearTimeout(summaryDeletionSyncTimer);
         summaryDeletionSyncTimer = null;
         try {
-            let processedRevision = -1;
-            while (processedRevision !== summaryDeletionSyncRevision) {
-                processedRevision = summaryDeletionSyncRevision;
+            while (pendingSummaryDeletionSync) {
+                const { sessionId, callbacks } = pendingSummaryDeletionSync;
+                pendingSummaryDeletionSync = null;
+                if (!isAutoTaskSessionCurrent(sessionId, callbacks)) continue;
                 const settings = getAutoSummarySettings();
                 try {
                     let result = null;
@@ -3797,13 +3808,13 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
             && typeof callbacks.syncSummaryToWorldbook === 'function';
         if (!canSyncVector && !canSyncWorldbook) return false;
 
-        summaryDeletionSyncRevision += 1;
+        const sessionId = getCurrentSessionId();
+        if (!isAutoTaskSessionCurrent(sessionId, callbacks)) return false;
+        // A deletion can be queued while the previous chat's sync is still running.
+        pendingSummaryDeletionSync = { sessionId, callbacks };
         if (summaryDeletionSyncRunning) return true;
         window.clearTimeout(summaryDeletionSyncTimer);
-        summaryDeletionSyncTimer = window.setTimeout(() => {
-            summaryDeletionSyncTimer = null;
-            void flushSummaryDeletionSync(callbacks);
-        }, SUMMARY_DELETION_SYNC_DELAY_MS);
+        summaryDeletionSyncTimer = window.setTimeout(flushSummaryDeletionSync, SUMMARY_DELETION_SYNC_DELAY_MS);
         return true;
     }
 
@@ -4242,6 +4253,9 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
         const tagFilterWarning = validateTaskRangeTagFilter(task.start, task.end);
         if (tagFilterWarning) return tagFilterWarning;
         const shouldRun = settings.directTrigger ? { action: 'confirm', postpone: 0 } : await confirmAutoTask(task, callbacks);
+        if (!isAutoTaskSessionCurrent(taskSessionId, callbacks)) {
+            return { success: false, aborted: true, sessionChanged: true, error: `${task.title}确认时聊天已切换，任务已取消。` };
+        }
         if (shouldRun?.action !== 'confirm') return { skipped: true };
         if (Number(shouldRun.postpone) > 0) {
             const postponeState = getLiveAutoTaskState(state, callbacks);
@@ -4339,6 +4353,7 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
                 force: true,
                 summaryPointer: pointers.summary,
             });
+            if (!isAutoTaskSessionCurrent(taskSessionId, callbacks)) return committed;
         }
         if (settings.autoVectorizeAfterHistory === true && typeof callbacks.syncSummaryToVectorBook === 'function') {
             try {
@@ -4356,7 +4371,7 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
                 console.warn('[yuzuki-Memory] Auto summary worldbook sync failed:', error);
             }
         }
-        callbacks.onUpdate?.(committed);
+        if (isAutoTaskSessionCurrent(taskSessionId, callbacks)) callbacks.onUpdate?.(committed);
         return committed;
     }
 
@@ -4369,6 +4384,9 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
         const autoSave = pluginSettings.traceRunMode === 'silent';
         if (!autoSave) {
             const shouldRun = await confirmAutoTask(task, callbacks);
+            if (!isAutoTaskSessionCurrent(taskSessionId, callbacks)) {
+                return { success: false, aborted: true, sessionChanged: true, error: `${task.title}确认时聊天已切换，任务已取消。` };
+            }
             if (shouldRun?.action !== 'confirm') return { skipped: true };
             if (Number(shouldRun.postpone) > 0) {
                 const postponeState = getLiveAutoTaskState(state, callbacks);
@@ -4526,6 +4544,7 @@ YYYY年MM月DD日,HH:mm-HH:mm [地点] 角色名 事件闭环描述
                     const result = activeTask.type === 'trace'
                         ? await runAutoTraceTask(activeState, activeTask, callbacks, { signal: autoTaskAbortController.signal })
                         : await runAutoSummaryTask(activeState, activeTask, settings, callbacks, { signal: autoTaskAbortController.signal });
+                    if (!isAutoTaskSessionCurrent(currentSessionId, callbacks)) break;
                     if (autoTaskInterruptedByForeground) {
                         autoTaskArmed = true;
                         autoTaskRetryPending = true;

@@ -860,6 +860,79 @@ test('explicit retry immediately requeues a failed automatic task for the same c
     assert.equal(harness.stateRef.current.records.memory_summary.length, 1);
 });
 
+test('task identity follows storage, including its no-chat state, and falls back to chatId and character zero', () => {
+    const h = createHarness({ activateAfterBind: false });
+    h.context.chatId = 'child';
+    h.memory.Storage.getCurrentSessionId = () => 'char:0:storage-child';
+    assert.equal(h.taskRunner.retryPendingAutoTask('char:0:storage-child'), true);
+    h.memory.Storage.getCurrentSessionId = () => null;
+    assert.equal(h.taskRunner.retryPendingAutoTask(), false);
+    delete h.memory.Storage.getCurrentSessionId;
+    assert.equal(h.taskRunner.retryPendingAutoTask('char:0:child'), true);
+    assert.equal(h.taskRunner.retryPendingAutoTask('char:test.png:auto-summary-test'), false);
+});
+
+for (const [type, count] of [['summary', 20], ['history', 200]]) {
+    test(type + ' respects zero delay at the exact threshold and defaults on invalid input', async () => {
+        for (const delay of [0, '0', null, '', 'invalid']) {
+            const h = createHarness({
+                chatLength: count,
+                autoSummarySettings: {
+                    summaryEnabled: type === 'summary', historyEnabled: type === 'history',
+                    [type + 'Delay']: delay,
+                },
+            });
+            h.advance();
+            await h.runNextTimer();
+            assert.equal(h.generatedCount, delay === 0 || delay === '0' ? 1 : 0, String(delay));
+        }
+    });
+}
+
+for (const type of ['summary', 'trace']) {
+    test(type + ' confirmation cannot start or postpone a task in another chat', async () => {
+        for (const postpone of [0, 5]) {
+            const h = createHarness({
+                chatLength: 43,
+                directTrigger: false,
+                pluginSettings: {
+                    enableFilling: type === 'trace', fillMode: 'batch', traceBatchEnabled: true, traceRunMode: 'confirm',
+                },
+                autoSummarySettings: { summaryEnabled: true, historyEnabled: false },
+                confirmAutoTask() {
+                    // The context metadata can still contain the previous file name.
+                    h.stateRef.current = { ...clone(h.stateRef.current), sessionId: 'char:0:other' };
+                    return { action: 'confirm', postpone };
+                },
+            });
+            h.advance();
+            await h.runNextTimer();
+            assert.deepEqual(h.promptedTasks.map(task => task.type), [type]);
+            assert.equal(h.generatedCount, 0);
+            assert.equal(h.saveCalls.length, 0);
+            assert.equal(h.failurePayloads.length, 0);
+            assert.equal(h.stateRef.current.settings.manualPointers[type + 'PostponeUntil'], 0);
+        }
+    });
+}
+
+test('a switch during post-summary floor hiding cancels the remaining sync and follow-up tasks', async () => {
+    const h = createHarness({ autoSyncSummaryWorldbook: true, autoSummarySettings: { hideSummaryFloors: true } });
+    h.memory.FloorHider = {
+        async applySummaryPointerHiding() {
+            h.stateRef.current = { ...clone(h.stateRef.current), sessionId: 'char:0:other' };
+            return { success: true };
+        },
+    };
+    h.advance();
+    await h.runNextTimer();
+    assert.equal(h.generatedCount, 1);
+    assert.equal(h.saveCalls.length, 1);
+    assert.equal(h.stateRef.current.sessionId, 'char:0:other');
+    assert.equal(h.worldbookSyncCalls.length, 0);
+    assert.equal(h.updateCount, 0);
+});
+
 test('postponing a history summary delays the reminder without shifting its range', async () => {
     const harness = createHarness({
         directTrigger: false,
@@ -996,6 +1069,42 @@ test('deleting into a later manual summary removes it and restores the previous 
     assert.equal(harness.saveCalls.length, 1);
     assert.equal(harness.saveCalls[0].saveOptions.saveOrigin, 'message-deleted-reconcile');
     assert.equal(harness.updateCount, 1);
+});
+
+test('deletion sync skips a changed or switching chat and accepts a new deletion after the switch', async () => {
+    for (const setting of ['autoSyncSummaryWorldbook', 'autoVectorizeAfterHistory']) {
+        const h = createHarness({ activateAfterBind: false, [setting]: true });
+        assert.equal(h.taskRunner.scheduleSummaryDeletionSync(), true);
+        h.stateRef.current.sessionId = 'char:0:other';
+        await h.runNextTimer();
+        assert.equal(h.taskRunner.scheduleSummaryDeletionSync(), true);
+        h.memory.Storage.isSessionSwitching = () => true;
+        await h.runNextTimer();
+        assert.equal(h.vectorSyncCalls.length + h.worldbookSyncCalls.length, 0);
+        assert.equal(h.taskRunner.scheduleSummaryDeletionSync(), false);
+        h.memory.Storage.isSessionSwitching = () => false;
+        assert.equal(h.taskRunner.scheduleSummaryDeletionSync(), true);
+        await h.runNextTimer();
+        assert.equal(h.vectorSyncCalls.length + h.worldbookSyncCalls.length, 1);
+    }
+});
+
+test('a deletion queued during a running sync uses the new chat callbacks exactly once', async () => {
+    const h = createHarness({ activateAfterBind: false, autoSyncSummaryWorldbook: true });
+    const calls = [];
+    const next = { syncSummaryToWorldbook: async () => { calls.push('second'); } };
+    h.taskRunner.scheduleSummaryDeletionSync({
+        async syncSummaryToWorldbook() {
+            calls.push('first');
+            if (calls.length !== 1) return;
+            h.stateRef.current.sessionId = 'char:0:other';
+            h.taskRunner.scheduleSummaryDeletionSync(next);
+            h.taskRunner.scheduleSummaryDeletionSync(next);
+        },
+    });
+    await h.runNextTimer();
+    assert.deepEqual(calls, ['first', 'second']);
+    assert.equal(h.pendingTimerCount, 0);
 });
 
 test('deleting a summary schedules the enabled vector summary synchronization', async () => {

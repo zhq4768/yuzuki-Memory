@@ -44,6 +44,7 @@
     const FETCH_PREVIEW_FLAG = Symbol.for('yzmMemoryRequestPreview');
     const FETCH_FINAL_CAPTURED_FLAG = Symbol.for('yzmMemoryRequestFinalCaptured');
     const TRANSPORT_MESSAGE_METADATA_KEYS = new Set([
+        'is_yzm_hidden_floor',
         'isGaigaiData',
         'isGaigaiPrompt',
         'isGaigaiVector',
@@ -456,6 +457,7 @@
 
     function isContextDialogueMessage(message) {
         if (!message || typeof message !== 'object') return false;
+        if (YuzukiMemory.FloorHider?.canManageFloor) return YuzukiMemory.FloorHider.canManageFloor(message);
         if (isPluginLikeRequestMessage(message)) return false;
         const role = String(message.role || '').toLowerCase();
         if (role === 'system' || role === 'tool' || role === 'function') return false;
@@ -505,16 +507,16 @@
 
     function isRequestDialogueMessage(message) {
         if (!message || typeof message !== 'object') return false;
-        if (isPluginLikeRequestMessage(message)) return false;
+        if (isPluginLikeRequestMessage(message) || message.is_system_prompt === true) return false;
+        // Exact text matches must respect the same system/tool boundary as positional matches.
+        const role = String(message.role || '').toLowerCase();
+        const name = String(message.name || message.identifier || '').toLowerCase();
+        if (role === 'system' || role === 'tool' || role === 'function' || name === 'system') return false;
         return !!getMessageRoleKind(message);
     }
 
     function isRequestFloorMatchCandidate(message) {
         if (!isRequestDialogueMessage(message)) return false;
-        const role = String(message?.role || '').toLowerCase();
-        const name = String(message?.name || message?.identifier || '').toLowerCase();
-        if (role === 'system' || role === 'tool' || role === 'function' || name === 'system') return false;
-        if (message?.is_system_prompt === true) return false;
         if (message?.is_system === true
             && message?.is_user !== true
             && message?.is_user !== false
@@ -703,6 +705,11 @@
                 message.yzmContextFloorId = `context:${contextEntry.index}`;
                 message.yzmContextFloorHidden = contextEntry.hidden === true;
                 message.yzmContextFloorFirst = contextEntry.index === 0;
+                // /unhide clears is_system but may leave a legacy marker on the outgoing copy.
+                if (!contextEntry.hidden && message.is_system === false && message.is_yzm_hidden_floor === true
+                    && contextEntry.signature && getMessageMatchSignature(message) === contextEntry.signature) {
+                    delete message.is_yzm_hidden_floor;
+                }
                 matched += 1;
             });
 

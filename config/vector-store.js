@@ -27,6 +27,12 @@
     const BOOK_KIND_ITEM_TRACKING = 'item_tracking';
     const BOOK_KIND_WORLD_SETTING = 'world_setting';
     const BOOK_OWNER_SESSION = 'session';
+    const SESSION_BOOK_PREFIXES = {
+        [BOOK_KIND_SUMMARY]: 'yzm_summary_book_',
+        [BOOK_KIND_CHARACTER_PROFILE]: 'yzm_character_book_',
+        [BOOK_KIND_ITEM_TRACKING]: 'yzm_item_tracking_book_',
+        [BOOK_KIND_WORLD_SETTING]: 'yzm_world_setting_book_',
+    };
     const AUTO_NAMED_BOOK_KINDS = [
         BOOK_KIND_SUMMARY,
         BOOK_KIND_CHARACTER_PROFILE,
@@ -126,16 +132,22 @@
         }
 
         getSessionOwner(sessionId = this.getCurrentSessionId(), overrides = {}) {
+            sessionId = String(sessionId || '').trim();
+            const groupId = /^group:([^:]+):/.exec(sessionId)?.[1] || '';
+            // A delayed sync can target a chat that is no longer open.
+            if (sessionId !== this.getCurrentSessionId()) {
+                return this.normalizeSessionOwner({ groupId, ...overrides, sessionId });
+            }
             const context = this.getContext();
             const character = Array.isArray(context?.characters) ? context.characters[context.characterId] : null;
-            const currentChatId = context?.chatMetadata?.file_name
+            const currentChatId = context?.chatId
+                || context?.chatMetadata?.file_name
                 || window.chat_metadata?.file_name
-                || context?.chatId
                 || this.extractChatIdFromSessionId(sessionId);
             return {
-                sessionId: String(sessionId || '').trim(),
+                sessionId,
                 chatId: this.normalizeChatId(overrides.chatId || currentChatId),
-                groupId: String(overrides.groupId ?? context?.groupId ?? '').trim(),
+                groupId: String(overrides.groupId ?? context?.groupId ?? groupId).trim(),
                 characterAvatar: String(overrides.characterAvatar ?? character?.avatar ?? '').trim(),
             };
         }
@@ -154,23 +166,23 @@
         getBookKind(bookId, book = this.library[bookId]) {
             const kind = String(book?.kind || '').trim();
             if (AUTO_NAMED_BOOK_KINDS.includes(kind)) return kind;
-            const id = String(bookId || '');
-            if (id.startsWith('yzm_summary_book_')) return BOOK_KIND_SUMMARY;
-            if (id.startsWith('yzm_character_book_')) return BOOK_KIND_CHARACTER_PROFILE;
-            if (id.startsWith('yzm_item_tracking_book_')) return BOOK_KIND_ITEM_TRACKING;
-            if (id.startsWith('yzm_world_setting_book_')) return BOOK_KIND_WORLD_SETTING;
-            return '';
+            return AUTO_NAMED_BOOK_KINDS.find(candidate => this.isGeneratedSessionBookId(bookId, candidate)) || '';
         }
 
         isGeneratedSessionBookId(bookId, kind = '') {
             const expectedKind = String(kind || '').trim();
-            const prefix = {
-                [BOOK_KIND_SUMMARY]: 'yzm_summary_book_',
-                [BOOK_KIND_CHARACTER_PROFILE]: 'yzm_character_book_',
-                [BOOK_KIND_ITEM_TRACKING]: 'yzm_item_tracking_book_',
-                [BOOK_KIND_WORLD_SETTING]: 'yzm_world_setting_book_',
-            }[expectedKind];
+            const prefix = SESSION_BOOK_PREFIXES[expectedKind];
             return Boolean(prefix && String(bookId || '').startsWith(prefix));
+        }
+
+        getManagedBookId(kind, sessionId) {
+            const key = String(sessionId || '').trim() || 'default';
+            const existing = this.findSessionBookId(kind, key);
+            if (existing) return existing; // Retain the original collection and active-book references.
+            const base = SESSION_BOOK_PREFIXES[kind] + this.hashToken(key);
+            let id = base;
+            for (let suffix = 1; Object.hasOwn(this.library, id); suffix += 1) id = `${base}_${suffix}`;
+            return id;
         }
 
         isSessionOwnedBook(bookId, book = this.library[bookId]) {
@@ -190,11 +202,14 @@
             if (!book || !this.isSessionOwnedBook(bookId, book)) return Boolean(book);
             const normalizedSessionId = String(sessionId || '').trim();
             if (!normalizedSessionId) return false;
-            if (String(book.sessionId || '') === normalizedSessionId) return true;
-            if (this.getCurrentSessionAliases().includes(String(book.sessionId || ''))) return true;
-
+            const exact = String(book.sessionId || '') === normalizedSessionId;
+            if (normalizedSessionId !== this.getCurrentSessionId()) return exact;
             const owner = this.getBookSessionOwner(bookId, book);
             const currentOwner = this.getSessionOwner(normalizedSessionId);
+            if (owner.groupId && owner.groupId !== currentOwner.groupId) return false;
+            if (owner.characterAvatar && !owner.groupId && (currentOwner.groupId
+                || (currentOwner.characterAvatar && owner.characterAvatar !== currentOwner.characterAvatar))) return false;
+            if (exact || this.getCurrentSessionAliases().includes(String(book.sessionId || ''))) return true;
             if (!owner?.chatId || owner.chatId !== currentOwner.chatId) return false;
             if (owner.groupId || currentOwner.groupId) return Boolean(owner.groupId && owner.groupId === currentOwner.groupId);
             return Boolean(owner.characterAvatar && owner.characterAvatar === currentOwner.characterAvatar);
@@ -223,6 +238,7 @@
                 this.isSessionOwnedBook(bookId, book)
                 && this.getBookKind(bookId, book) === expectedKind
                 && String(book.sessionId || '') === normalizedSessionId
+                && this.isBookVisibleInSession(bookId, normalizedSessionId)
             ))?.[0] || '';
         }
 
@@ -1644,19 +1660,33 @@
         }
 
         async syncSummaryToBook(chunks, sessionId = 'default', bookName = '') {
-            await this.whenReady();
-            const normalizedChunks = await this.normalizeChunks(chunks);
-            const normalizedSessionId = String(sessionId || 'default');
-            const id = this.findSessionBookId(BOOK_KIND_SUMMARY, normalizedSessionId)
-                || `yzm_summary_book_${normalizedSessionId.replace(/[^\w-]/g, '_')}`;
-            // Synchronization can replace the book object. Serialize it with index
-            // writes so an in-flight embedding cannot finish on a detached book.
-            return this.enqueueVectorTask(id, () => this.runSyncSummaryToBook(
-                id, normalizedChunks, normalizedSessionId, bookName
-            ));
+            const name = this.getManagedBookName(BOOK_KIND_SUMMARY, String(bookName || '').trim() || '当前会话');
+            return this.syncManagedBook(BOOK_KIND_SUMMARY, chunks, sessionId, name);
         }
 
-        async runSyncSummaryToBook(id, normalizedChunks, normalizedSessionId, bookName) {
+        async syncManagedBook(kind, chunks, sessionId, normalizedName) {
+            const normalizedSessionId = String(sessionId || '').trim() || 'default';
+            const owner = this.getSessionOwner(normalizedSessionId);
+            if (!this.isLoaded) await this.whenReady();
+            const id = this.getManagedBookId(kind, normalizedSessionId);
+            // Queue normalization too, so an earlier update or purge cannot overtake a later one.
+            return this.enqueueVectorTask(id, async () => {
+                const normalizedChunks = await this.normalizeChunks(chunks);
+                // A rename or session switch may have changed ownership while we waited.
+                const existing = this.findSessionBookId(kind, normalizedSessionId);
+                if ((existing || this.library[id]) && existing !== id) {
+                    return { success: false, bookId: id, error: '向量书归属已变化，已跳过同步' };
+                }
+                const result = await this.runSyncManagedBook(id, kind, normalizedChunks, normalizedSessionId, normalizedName, owner);
+                if (result.success && result.count && (!this.getCurrentSessionId() || this.isBookVisibleInSession(id))) {
+                    this.selectedBookId = id;
+                    this.toggleActiveBook(id, true);
+                }
+                return result;
+            });
+        }
+
+        async runSyncManagedBook(id, kind, normalizedChunks, normalizedSessionId, normalizedName, owner) {
             const oldBook = this.library[id];
             if (!normalizedChunks.length) {
                 if (!oldBook) return { success: true, bookId: id, count: 0, unchanged: true, removed: false };
@@ -1664,48 +1694,41 @@
                 return { success: true, bookId: id, count: 0, removed: true };
             }
 
-            const normalizedName = this.getManagedBookName(
-                BOOK_KIND_SUMMARY,
-                String(bookName || '').trim() || '当前会话'
-            ) || '当前会话 - 记忆总结';
             const oldName = String(oldBook?.name || '').trim();
             const autoName = oldBook ? oldBook.autoName !== false : true;
             const nextName = autoName ? normalizedName : (oldName || normalizedName);
             const unchanged = oldBook
                 && oldBook.name === nextName
-                && oldBook.kind === BOOK_KIND_SUMMARY
+                && oldBook.kind === kind
                 && oldBook.sessionId === normalizedSessionId
                 && this.areChunksEqual(oldBook.chunks, normalizedChunks);
             if (unchanged) {
-                this.selectedBookId = id;
-                this.toggleActiveBook(id, true);
                 return { success: true, bookId: id, count: normalizedChunks.length, unchanged: true };
             }
             const preserved = this.buildPreservedVectorState(oldBook, normalizedChunks);
 
             this.library[id] = this.normalizeBook({
                 name: nextName,
-                kind: BOOK_KIND_SUMMARY,
+                kind,
                 autoName,
                 ownerType: BOOK_OWNER_SESSION,
-                owner: this.getSessionOwner(normalizedSessionId),
+                owner: oldBook?.owner?.chatId === owner.chatId && !owner.characterAvatar && !owner.groupId
+                    ? { ...oldBook.owner, sessionId: normalizedSessionId } : owner,
                 sessionId: normalizedSessionId,
                 chunks: normalizedChunks,
                 ...preserved,
                 createTime: oldBook?.createTime || Date.now(),
                 updateTime: Date.now(),
             }, nextName);
-            this.selectedBookId = id;
             // A reload may resync older chat metadata. Completion belongs to the
             // stored text hashes, not only the flags in the previous catalog.
-            await this.reconcileExternalVectorStates([id]);
-            if (!await this.saveLibrary()) return { success: false, bookId: id, error: '总结向量书未能保存到向量目录' };
-            this.toggleActiveBook(id, true);
+            if (kind === BOOK_KIND_SUMMARY) await this.reconcileExternalVectorStates([id]);
+            if (!await this.saveLibrary()) return { success: false, bookId: id, error: '向量书未能保存到向量目录' };
             return { success: true, bookId: id, count: normalizedChunks.length };
         }
 
         getCharacterProfileBookId(sessionId = 'default') {
-            return `yzm_character_book_${String(sessionId || 'default').replace(/[^\w-]/g, '_')}`;
+            return this.getManagedBookId(BOOK_KIND_CHARACTER_PROFILE, sessionId);
         }
 
         isCharacterProfileBook(bookId) {
@@ -1715,7 +1738,7 @@
         }
 
         getItemTrackingBookId(sessionId = 'default') {
-            return `yzm_item_tracking_book_${String(sessionId || 'default').replace(/[^\w-]/g, '_')}`;
+            return this.getManagedBookId(BOOK_KIND_ITEM_TRACKING, sessionId);
         }
 
         isItemTrackingBook(bookId) {
@@ -1725,7 +1748,7 @@
         }
 
         getWorldSettingBookId(sessionId = 'default') {
-            return `yzm_world_setting_book_${String(sessionId || 'default').replace(/[^\w-]/g, '_')}`;
+            return this.getManagedBookId(BOOK_KIND_WORLD_SETTING, sessionId);
         }
 
         isWorldSettingBook(bookId) {
@@ -1765,6 +1788,7 @@
             const now = Date.now();
             Object.entries(this.library).forEach(([bookId, book]) => {
                 if (!book || !this.isSessionOwnedBook(bookId, book) || String(book.sessionId || '') !== normalizedSessionId || book.autoName === false) return;
+                if (!this.isBookVisibleInSession(bookId, normalizedSessionId)) return;
                 let kind = book.kind;
                 if (kind !== BOOK_KIND_SUMMARY) {
                     if (this.isCharacterProfileBook(bookId)) kind = BOOK_KIND_CHARACTER_PROFILE;
@@ -1796,135 +1820,15 @@
         }
 
         async syncCharacterProfilesToBook(chunks, sessionId = 'default', bookName = '') {
-            const normalizedChunks = await this.normalizeChunks(chunks);
-            const normalizedSessionId = String(sessionId || 'default');
-            const id = this.findSessionBookId(BOOK_KIND_CHARACTER_PROFILE, normalizedSessionId)
-                || this.getCharacterProfileBookId(normalizedSessionId);
-            const oldBook = this.library[id];
-            if (!normalizedChunks.length) {
-                if (!oldBook) return { success: true, bookId: id, count: 0, unchanged: true, removed: false };
-                await this.deleteBook(id);
-                return { success: true, bookId: id, count: 0, removed: true };
-            }
-            const normalizedName = String(bookName || '').trim() || '当前会话角色档案';
-            const autoName = oldBook ? oldBook.autoName !== false : true;
-            const nextName = autoName ? normalizedName : String(oldBook?.name || normalizedName);
-            const unchanged = oldBook
-                && oldBook.name === nextName
-                && oldBook.kind === BOOK_KIND_CHARACTER_PROFILE
-                && oldBook.sessionId === normalizedSessionId
-                && this.areChunksEqual(oldBook.chunks, normalizedChunks);
-            if (unchanged) {
-                this.selectedBookId = id;
-                this.toggleActiveBook(id, true);
-                return { success: true, bookId: id, count: normalizedChunks.length, unchanged: true };
-            }
-            const preserved = this.buildPreservedVectorState(oldBook, normalizedChunks);
-
-            this.library[id] = this.normalizeBook({
-                name: nextName,
-                kind: BOOK_KIND_CHARACTER_PROFILE,
-                autoName,
-                ownerType: BOOK_OWNER_SESSION,
-                owner: this.getSessionOwner(normalizedSessionId),
-                sessionId: normalizedSessionId,
-                chunks: normalizedChunks,
-                ...preserved,
-                createTime: oldBook?.createTime || Date.now(),
-                updateTime: Date.now(),
-            }, normalizedName);
-            this.selectedBookId = id;
-            await this.saveLibrary();
-            this.toggleActiveBook(id, true);
-            return { success: true, bookId: id, count: normalizedChunks.length };
+            return this.syncManagedBook(BOOK_KIND_CHARACTER_PROFILE, chunks, sessionId, String(bookName || '').trim() || '当前会话角色档案');
         }
 
         async syncItemTrackingToBook(chunks, sessionId = 'default', bookName = '') {
-            const normalizedChunks = await this.normalizeChunks(chunks);
-            const normalizedSessionId = String(sessionId || 'default');
-            const id = this.findSessionBookId(BOOK_KIND_ITEM_TRACKING, normalizedSessionId)
-                || this.getItemTrackingBookId(normalizedSessionId);
-            const oldBook = this.library[id];
-            if (!normalizedChunks.length) {
-                if (!oldBook) return { success: true, bookId: id, count: 0, unchanged: true, removed: false };
-                await this.deleteBook(id);
-                return { success: true, bookId: id, count: 0, removed: true };
-            }
-            const normalizedName = String(bookName || '').trim() || '当前会话物品追踪';
-            const autoName = oldBook ? oldBook.autoName !== false : true;
-            const nextName = autoName ? normalizedName : String(oldBook?.name || normalizedName);
-            const unchanged = oldBook
-                && oldBook.name === nextName
-                && oldBook.kind === BOOK_KIND_ITEM_TRACKING
-                && oldBook.sessionId === normalizedSessionId
-                && this.areChunksEqual(oldBook.chunks, normalizedChunks);
-            if (unchanged) {
-                this.selectedBookId = id;
-                this.toggleActiveBook(id, true);
-                return { success: true, bookId: id, count: normalizedChunks.length, unchanged: true };
-            }
-            const preserved = this.buildPreservedVectorState(oldBook, normalizedChunks);
-
-            this.library[id] = this.normalizeBook({
-                name: nextName,
-                kind: BOOK_KIND_ITEM_TRACKING,
-                autoName,
-                ownerType: BOOK_OWNER_SESSION,
-                owner: this.getSessionOwner(normalizedSessionId),
-                sessionId: normalizedSessionId,
-                chunks: normalizedChunks,
-                ...preserved,
-                createTime: oldBook?.createTime || Date.now(),
-                updateTime: Date.now(),
-            }, nextName);
-            this.selectedBookId = id;
-            await this.saveLibrary();
-            this.toggleActiveBook(id, true);
-            return { success: true, bookId: id, count: normalizedChunks.length };
+            return this.syncManagedBook(BOOK_KIND_ITEM_TRACKING, chunks, sessionId, String(bookName || '').trim() || '当前会话物品追踪');
         }
 
         async syncWorldSettingsToBook(chunks, sessionId = 'default', bookName = '') {
-            const normalizedChunks = await this.normalizeChunks(chunks);
-            const normalizedSessionId = String(sessionId || 'default');
-            const id = this.findSessionBookId(BOOK_KIND_WORLD_SETTING, normalizedSessionId)
-                || this.getWorldSettingBookId(normalizedSessionId);
-            const oldBook = this.library[id];
-            if (!normalizedChunks.length) {
-                if (!oldBook) return { success: true, bookId: id, count: 0, unchanged: true, removed: false };
-                await this.deleteBook(id);
-                return { success: true, bookId: id, count: 0, removed: true };
-            }
-            const normalizedName = String(bookName || '').trim() || '当前会话世界设定';
-            const autoName = oldBook ? oldBook.autoName !== false : true;
-            const nextName = autoName ? normalizedName : String(oldBook?.name || normalizedName);
-            const unchanged = oldBook
-                && oldBook.name === nextName
-                && oldBook.kind === BOOK_KIND_WORLD_SETTING
-                && oldBook.sessionId === normalizedSessionId
-                && this.areChunksEqual(oldBook.chunks, normalizedChunks);
-            if (unchanged) {
-                this.selectedBookId = id;
-                this.toggleActiveBook(id, true);
-                return { success: true, bookId: id, count: normalizedChunks.length, unchanged: true };
-            }
-            const preserved = this.buildPreservedVectorState(oldBook, normalizedChunks);
-
-            this.library[id] = this.normalizeBook({
-                name: nextName,
-                kind: BOOK_KIND_WORLD_SETTING,
-                autoName,
-                ownerType: BOOK_OWNER_SESSION,
-                owner: this.getSessionOwner(normalizedSessionId),
-                sessionId: normalizedSessionId,
-                chunks: normalizedChunks,
-                ...preserved,
-                createTime: oldBook?.createTime || Date.now(),
-                updateTime: Date.now(),
-            }, nextName);
-            this.selectedBookId = id;
-            await this.saveLibrary();
-            this.toggleActiveBook(id, true);
-            return { success: true, bookId: id, count: normalizedChunks.length };
+            return this.syncManagedBook(BOOK_KIND_WORLD_SETTING, chunks, sessionId, String(bookName || '').trim() || '当前会话世界设定');
         }
 
         hashText(text) {

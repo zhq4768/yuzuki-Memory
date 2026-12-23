@@ -86,18 +86,30 @@
         return true;
     }
 
+    // Only claim actual dialogue. Never adopt a pre-existing /hide or a host system entry.
+    function canManageFloor(message) {
+        if (!isDialogueMessage(message) || message.is_system_prompt || message.extra?.type
+            || message.extra?.isSmallSys || message.extra?.tool_invocations?.length
+            || message.isYuzukiTimedPrompt || (message.isYuzukiStoryDirector && !message.is_user && message.role !== 'user')
+            || message.yzmMemoryInternal || message.yzmMemoryInjectionType
+            || message.gaigaiPhoneSignal || message.isPhoneMessage || message.isMusicMessage
+            || message.isVirtualPhoneApiCall) return false;
+        const role = String(message.role || '').toLowerCase();
+        return role ? ['user', 'assistant', 'human', 'model', 'ai'].includes(role) : typeof message.is_user === 'boolean';
+    }
+
+    function getHideRangeEnd(chat, keepFloors) {
+        let remaining = keepFloors;
+        for (let index = chat.length - 1; index >= 0; index -= 1) {
+            if (!canManageFloor(chat[index])) continue;
+            if (remaining <= 0) return index;
+            remaining -= 1;
+        }
+        return -1;
+    }
+
     function collectIndicesToHide(chat, keepFloors, options = {}) {
-        const dialogueIndexMap = [];
-        chat.forEach((message, index) => {
-            if (isDialogueMessage(message)) dialogueIndexMap.push(index);
-        });
-
-        const dialogueCount = dialogueIndexMap.length;
-        if (dialogueCount <= keepFloors) return [];
-
-        const hideDialogueCount = dialogueCount - keepFloors;
-        const hideRangeEnd = dialogueIndexMap[hideDialogueCount - 1];
-        if (!Number.isInteger(hideRangeEnd) || hideRangeEnd < 0) return [];
+        const hideRangeEnd = getHideRangeEnd(chat, keepFloors);
 
         const rangeStart = options.keepFirstFloorVisible === true ? 1 : 0;
         if (hideRangeEnd < rangeStart) return [];
@@ -221,12 +233,47 @@
         });
     }
 
+    // Branches copy their parent's flags, even when the cut falls inside a hidden
+    // prefix. Restore the child's retained window before the host filters is_system.
+    // Do not initiate a full chat save on load. The next normal save persists it.
+    function restoreBranchWindow(context, settings, expectedSessionId) {
+        const storage = YuzukiMemory.Storage;
+        if (!settings.hideFloorsEnabled || storage?.isSessionSwitching?.()) return;
+        const chat = context?.chat;
+        const metadata = context?.chatMetadata;
+        const current = String(context?.chatId || metadata?.file_name || chat?.file_name || '').trim();
+        const globalMeta = window.chat_metadata;
+        const compatibleGlobal = globalMeta?.file_name === current || (!metadata && !globalMeta?.file_name)
+            ? globalMeta : null;
+        const parent = String(metadata?.main_chat ?? compatibleGlobal?.main_chat ?? '').trim();
+        if (!parent || !current || parent === current || !Array.isArray(chat) || !chat.length) return;
+        if (expectedSessionId && expectedSessionId !== storage?.getCurrentSessionId?.()) return;
+        const target = storage?.captureChatSaveTarget?.(context);
+        if (target && !storage.isChatSaveTargetCurrent(target)) return;
+
+        const end = getHideRangeEnd(chat, settings.hiddenFloorCount);
+        const restore = (index) => {
+            const message = chat[index];
+            if (message?.is_system !== true || message.is_yzm_hidden_floor !== true || !canManageFloor(message)) return;
+            message.is_system = false;
+            delete message.is_yzm_hidden_floor;
+            updateMessageDom(index, false);
+        };
+        if (settings.keepFirstFloorVisible && end >= 0) restore(0);
+        for (let index = end + 1; index < chat.length; index += 1) restore(index);
+    }
+
+    function restoreCurrentBranch(expectedSessionId) {
+        if (YuzukiMemory.FloorHider?.activeInstallId !== INSTALL_ID) return;
+        restoreBranchWindow(getContext(), loadSettings(), expectedSessionId);
+    }
+
     async function ensureFirstFloorVisible(options = {}) {
         if (YuzukiMemory.Storage?.isSessionSwitching?.()) return { success: false, skipped: true, reason: 'session_switching' };
         const context = options.context || getContext();
         const chat = options.chat || context?.chat;
         const firstMessage = Array.isArray(chat) ? chat[0] : null;
-        if (!firstMessage || firstMessage.is_yzm_hidden_floor !== true) {
+        if (!canManageFloor(firstMessage) || firstMessage.is_yzm_hidden_floor !== true) {
             return { success: true, count: 0, indices: [] };
         }
 
@@ -271,17 +318,17 @@
             || (target && !YuzukiMemory.Storage.isChatSaveTargetCurrent(target))) {
             return { success: false, skipped: true, reason: 'session_changed' };
         }
-        let count = 0;
-        indices.forEach((index) => {
-            if (!chat[index]) return;
+        const changed = indices.filter(index => canManageFloor(chat[index]) && chat[index].is_system !== true);
+        if (!changed.length) return { success: true, count: 0, indices: [] };
+        changed.forEach((index) => {
             chat[index].is_system = true;
             chat[index].is_yzm_hidden_floor = true;
             updateMessageDom(index);
-            count += 1;
         });
+        const count = changed.length;
         await saveChat(context, target);
         console.log(`[yuzuki-Memory] ${label}：隐藏 ${count} 条。`);
-        return { success: true, count, indices: [...indices] };
+        return { success: true, count, indices: changed };
     }
 
     async function applyContextLimitHiding(options = {}) {
@@ -297,6 +344,7 @@
         const saveTarget = YuzukiMemory.Storage?.captureChatSaveTarget?.(context);
 
         const keepFirstFloorVisible = options.keepFirstFloorVisible ?? settings.keepFirstFloorVisible;
+        restoreBranchWindow(context, { ...settings, hiddenFloorCount: keepFloors, keepFirstFloorVisible });
         if (keepFirstFloorVisible) await ensureFirstFloorVisible({ context, chat });
         const indices = collectIndicesToHide(chat, keepFloors, { keepFirstFloorVisible });
         if (!indices.length) return { success: true, count: 0, indices: [] };
@@ -411,6 +459,14 @@
             eventTypes.GENERATE_BEFORE_COMBINE_PROMPTS || 'generate_before_combine_prompts',
         ].filter(Boolean));
         eventNames.forEach((eventName) => eventSource.on(eventName, handleBeforePromptBuild));
+        // A normal switch finishes asynchronously. Initial and same-ID reloads
+        // do not always emit the plugin's session-ready event.
+        window.addEventListener?.('yzm-memory-session-ready', event => restoreCurrentBranch(event.detail?.sessionId));
+        eventSource.on(eventTypes.CHAT_CHANGED || 'chat_changed', () => {
+            const sessionId = YuzukiMemory.Storage?.getCurrentSessionId?.();
+            window.setTimeout(() => restoreCurrentBranch(sessionId), 0);
+        });
+        (YuzukiMemory.readyPromise || Promise.resolve()).then(() => restoreCurrentBranch());
         YuzukiMemory.FloorHider.preGenerationHooksInstalled = true;
         YuzukiMemory.FloorHider.preGenerationHooksInstallId = INSTALL_ID;
         YuzukiMemory.FloorHider.preGenerationHookNames = [...eventNames];
@@ -419,6 +475,7 @@
 
     YuzukiMemory.FloorHider = Object.assign(YuzukiMemory.FloorHider || {}, {
         activeInstallId: INSTALL_ID,
+        canManageFloor,
         loadSettings,
         loadAutoSummarySettings,
         collectIndicesToHide,
