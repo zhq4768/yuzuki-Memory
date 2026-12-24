@@ -803,17 +803,15 @@ test('embedding form saves and restores independent ordinary and summary recall 
     assert.equal(persisted.summaryRecallLimit, 6);
 });
 
-test('release metadata and update notice describe version 1.3.1-tt.1', () => {
-    assert.equal(manifest.version, '1.3.1-tt.1');
-    assert.match(indexSource, /const VERSION = '1\.3\.1-tt\.1';/);
+test('release metadata and update notice describe version 1.3.1-tt.2', () => {
+    assert.equal(manifest.version, '1.3.1-tt.2');
+    assert.match(indexSource, /const VERSION = '1\.3\.1-tt\.2';/);
 
     const noticeSource = getFunctionSource('openUpdateNoticeDialog');
     const items = noticeSource.match(/\[\s*([\s\S]*?)\]\s*\.forEach/)?.[1];
     assert.deepEqual(Array.from(items.matchAll(/'([^']+)'/g), (match) => match[1]), [
-        '【分支】普通隐藏模式下，按新分支的保留数量恢复被插件隐藏的历史楼层。',
-        '【发送】保护手动隐藏、系统提示和工具消息，修正重复过滤。',
-        '【记忆】切换聊天时拦截旧任务写入，修复总结延迟设为 0 仍需等待的问题。',
-        '【向量书】隔离不同聊天的书库，向量化失败时保留总结显示。',
+        '【优化】实时填表和追溯现在能识别被异常空行拆开的标题和字段，减少剧情摘要漏写、物品描述截断等情况。',
+        '【修复】删除前面的楼层后，后续楼层编号变化可能导致手动重放恢复的剧情摘要被误删。'
     ]);
 });
 

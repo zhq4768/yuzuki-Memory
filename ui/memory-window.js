@@ -2336,9 +2336,7 @@
     }
 
     function getCurrentCharacterStatusPromptId() {
-        const selectedId = String(getState().characterStatusPromptId || '').trim();
-        if (!selectedId) return '';
-        return getCharacterStatusPrompts().some((prompt) => prompt.id === selectedId) ? selectedId : '';
+        return YuzukiMemory.PromptLibrary.resolveCharacterStatusPrompt(getState(), getCharacterStatusPrompts())?.id || '';
     }
 
     function getActiveCharacterStatusPromptDraft() {
@@ -9765,20 +9763,22 @@
         const prompts = getCharacterStatusPrompts();
         const selectedId = getCurrentCharacterStatusPromptId();
         const draft = getActiveCharacterStatusPromptDraft();
-        const options = [
-            { label: prompts.length ? '不使用角色状态提示词' : '暂无角色状态提示词', value: '' },
-            ...prompts.map((prompt) => ({ label: prompt.name, value: prompt.id })),
-        ];
+        const options = selectedId
+            ? prompts.map((prompt) => ({ label: prompt.name, value: prompt.id }))
+            : [{ label: '不使用角色状态提示词', value: '' }];
         const selectWrap = createApiSelect(selectedId, options, 'characterStatusPrompt');
         const select = selectWrap.querySelector('.yzm-api-select');
         if (select) {
             select.dataset.yzmCharacterStatusPromptSelect = 'true';
+            select.disabled = !selectedId;
             select.setAttribute('aria-label', '当前会话角色状态提示词');
         }
 
         const selectionHint = document.createElement('div');
         selectionHint.className = 'yzm-scheme-editor-hint';
-        selectionHint.textContent = '提示词列表全局共享，但当前选择只保存到本聊天；为空时不会附加角色状态提示词。';
+        selectionHint.textContent = selectedId
+            ? '提示词列表全局共享。当前聊天会记住你的选择，关闭角色状态表后暂停使用。'
+            : '角色状态表已关闭。开启后会恢复本聊天上次的选择，若无可用选择则使用默认提示词。';
         const selectionActions = createApiActions([
             ['新增', 'fa-solid fa-plus', 'yzm-api-button-primary', 'newCharacterStatusPrompt'],
             ['保存', 'fa-regular fa-floppy-disk', '', 'saveCharacterStatusPrompt'],
@@ -9786,6 +9786,7 @@
         ]);
         selectionActions.querySelectorAll('[data-yzm-api-action]').forEach((button) => {
             button.dataset.yzmCharacterStatusPromptAction = button.dataset.yzmApiAction;
+            if (!selectedId) button.disabled = true;
         });
         if (!draft || draft.builtin) {
             selectionActions.querySelector('[data-yzm-character-status-prompt-action="saveCharacterStatusPrompt"]')?.setAttribute('disabled', 'true');
@@ -16126,10 +16127,8 @@
         intro.textContent = '本次更新内容：';
         const list = document.createElement('ul');
         [
-            '【分支】普通隐藏模式下，按新分支的保留数量恢复被插件隐藏的历史楼层。',
-            '【发送】保护手动隐藏、系统提示和工具消息，修正重复过滤。',
-            '【记忆】切换聊天时拦截旧任务写入，修复总结延迟设为 0 仍需等待的问题。',
-            '【向量书】隔离不同聊天的书库，向量化失败时保留总结显示。',
+            '【优化】实时填表和追溯现在能识别被异常空行拆开的标题和字段，减少剧情摘要漏写、物品描述截断等情况。',
+            '【修复】删除前面的楼层后，后续楼层编号变化可能导致手动重放恢复的剧情摘要被误删。'
         ].forEach((text) => {
             const item = document.createElement('li');
             item.textContent = text;
