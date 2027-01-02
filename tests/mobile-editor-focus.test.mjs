@@ -803,9 +803,9 @@ test('embedding form saves and restores independent ordinary and summary recall 
     assert.equal(persisted.summaryRecallLimit, 6);
 });
 
-test('release metadata and update notice describe version 1.3.2-tt.1', () => {
-    assert.equal(manifest.version, '1.3.2-tt.1');
-    assert.match(indexSource, /const VERSION = '1\.3\.2-tt\.1';/);
+test('release metadata and update notice describe version 1.3.2-tt.2', () => {
+    assert.equal(manifest.version, '1.3.2-tt.2');
+    assert.match(indexSource, /const VERSION = '1\.3\.2-tt\.2';/);
 
     const noticeSource = getFunctionSource('openUpdateNoticeDialog');
     const items = noticeSource.match(/\[\s*([\s\S]*?)\]\s*\.forEach/)?.[1];
